@@ -1,0 +1,147 @@
+services:
+  # --- Infrastructure ---
+  postgres:
+    image: postgres:16-alpine
+    environment:
+      POSTGRES_USER: postgres
+      POSTGRES_PASSWORD: postgres
+      POSTGRES_DB: annotated-paper
+    volumes:
+      - pgdata:/var/lib/postgresql/data
+#    ports:
+#      - "5432:5432"
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U postgres -d annotated-paper"]
+      interval: 5s
+      timeout: 3s
+      retries: 10
+    networks:
+      - internal
+
+  rabbitmq:
+    image: rabbitmq:3-management-alpine
+#    ports:
+#      - "5672:5672"
+#      - "15672:15672"
+    healthcheck:
+      test: ["CMD", "rabbitmq-diagnostics", "-q", "ping"]
+      interval: 10s
+      timeout: 5s
+      retries: 10
+    networks:
+      - internal
+
+  redis:
+    image: redis:7-alpine
+#    ports:
+#      - "6379:6379"
+    healthcheck:
+      test: ["CMD", "redis-cli", "ping"]
+      interval: 5s
+      timeout: 3s
+      retries: 10
+    networks:
+      - internal
+
+  # --- Application ---
+  server:
+    build: ./server
+#    ports:
+#      - "8000:8000"
+    env_file: .env.docker
+    environment:
+      DATABASE_URL: postgresql://postgres:postgres@postgres:5432/annotated-paper
+      CLIENT_DOMAIN: http://localhost:3000
+      CELERY_BROKER_URL: pyamqp://guest:guest@rabbitmq:5672//
+      WEBHOOK_BASE_URL: http://server:8000
+      CELERY_API_URL: http://jobs-api:8001
+    entrypoint: ["/bin/sh", "-c", "python app/scripts/run_migrations.py && gunicorn -c gunicorn.config.py app.main:app"]
+    depends_on:
+      postgres:
+        condition: service_healthy
+      rabbitmq:
+        condition: service_healthy
+    healthcheck:
+      test: ["CMD-SHELL", "python -c \"import urllib.request; urllib.request.urlopen('http://localhost:8000/api/')\""]
+      interval: 10s
+      timeout: 5s
+      retries: 10
+      start_period: 30s
+    networks:
+      internal:
+      macvlan_1:
+        ipv4_address: ${SERVER_MACVLAN_IP:-192.168.13.100}
+
+  client:
+    build:
+      context: ./client
+      dockerfile: Dockerfile.local
+      args:
+        NEXT_PUBLIC_API_URL: http://${SERVER_MACVLAN_IP:-192.168.13.100}:8000
+#    ports:
+#      - "3000:3000"
+    depends_on:
+      server:
+        condition: service_healthy
+    networks:
+      internal:
+      macvlan_1:
+        ipv4_address: ${CLIENT_MACVLAN_IP:-192.168.13.110}
+
+  jobs-worker:
+    build: ./jobs
+    command: >
+      /app/.venv/bin/celery --app src.celery_app worker
+      --loglevel=info
+      --concurrency=2
+      --max-tasks-per-child=1000
+      --without-gossip
+      --without-mingle
+      --without-heartbeat
+      --time-limit=300
+      --soft-time-limit=240
+    env_file: .env.docker
+    environment:
+      CELERY_BROKER_URL: pyamqp://guest:guest@rabbitmq:5672//
+      CELERY_RESULT_BACKEND: redis://redis:6379/0
+    depends_on:
+      rabbitmq:
+        condition: service_healthy
+      redis:
+        condition: service_healthy
+    networks:
+      - internal
+
+  jobs-api:
+    build: ./jobs
+    command: /app/.venv/bin/uvicorn src.app:app --host 0.0.0.0 --port 8001 --log-level info
+#    ports:
+#      - "8001:8001"
+    env_file: .env.docker
+    environment:
+      CELERY_BROKER_URL: pyamqp://guest:guest@rabbitmq:5672//
+      CELERY_RESULT_BACKEND: redis://redis:6379/0
+    depends_on:
+      rabbitmq:
+        condition: service_healthy
+      redis:
+        condition: service_healthy
+    healthcheck:
+      test: ["CMD", "curl", "-f", "http://localhost:8001/health"]
+      interval: 10s
+      timeout: 5s
+      retries: 5
+    networks:
+      internal:
+      macvlan_1:
+        ipv4_address: ${JOBS_API_MACVLAN_IP:-192.168.13.120}
+
+volumes:
+  pgdata:
+
+networks:
+  internal:
+    driver: bridge
+  macvlan_1:
+    external: true
+    name: macvlan_1
